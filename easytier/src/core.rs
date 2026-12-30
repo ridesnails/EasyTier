@@ -3,7 +3,7 @@ use crate::{
     common::{
         config::{
             ConfigFileControl, ConfigLoader, ConsoleLoggerConfig, FileLoggerConfig,
-            LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfigLoader,
+            LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardRule, TomlConfigLoader,
             VpnPortalClientConfig, VpnPortalConfig, add_proxy_network_to_config,
             load_config_from_file, load_toml_config_from_path,
             load_toml_config_from_str_with_source, parse_mapped_listener_urls,
@@ -22,7 +22,9 @@ use cidr::IpCidr;
 use clap::{
     Arg, ArgMatches, CommandFactory, FromArgMatches, Parser, builder::TypedValueParser as _,
 };
-use easytier_core::config::{DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config};
+use easytier_core::config::{
+    DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config, validate_derp_config,
+};
 use guarden::defer;
 use prost_types::field_descriptor_proto::Type;
 use rust_i18n::t;
@@ -190,6 +192,13 @@ struct NetworkOptions {
     ipv4: Option<String>,
 
     #[arg(
+        long = "derp-map",
+        env = "ET_DERP_MAP",
+        help = t!("core_clap.derp_map").to_string()
+    )]
+    derp_map: Option<String>,
+
+    #[arg(
         long,
         env = "ET_IPV6",
         help = t!("core_clap.ipv6").to_string()
@@ -350,6 +359,7 @@ struct NetworkOptions {
 
     #[arg(
         long,
+        visible_alias = "routes",
         env = "ET_MANUAL_ROUTES",
         value_delimiter = ',',
         help = t!("core_clap.manual_routes").to_string(),
@@ -536,15 +546,21 @@ impl Cli {
         count
     }
 
-    fn gen_listeners(addr: SocketAddr) -> impl Iterator<Item = String> {
-        let dynamic = addr.port() == 0;
-        IpScheme::VARIANTS.iter().map(move |proto| {
-            let mut addr = addr;
-            if !dynamic {
-                addr.set_port(addr.port() + proto.port_offset());
-            }
-            format!("{}://{}", proto, addr)
-        })
+    fn gen_listeners(addr: SocketAddr) -> anyhow::Result<Vec<String>> {
+        IpScheme::VARIANTS
+            .iter()
+            .map(|proto| {
+                let mut addr = addr;
+                if addr.port() != 0 {
+                    let offset = proto.port_offset();
+                    let port = addr.port().checked_add(offset).with_context(|| {
+                        format!("listener port overflow for {proto} at {addr} (offset {offset})")
+                    })?;
+                    addr.set_port(port);
+                }
+                Ok(format!("{}://{}", proto, addr))
+            })
+            .collect()
     }
 
     fn parse_listeners(no_listener: bool, listeners: Vec<String>) -> anyhow::Result<Vec<String>> {
@@ -559,17 +575,17 @@ impl Cli {
                 parsed.extend(Self::gen_listeners(SocketAddr::new(
                     "0.0.0.0".parse()?,
                     port,
-                )));
+                ))?);
                 continue;
             }
 
             if let Ok(ip) = l.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
-                parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010)));
+                parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010))?);
                 continue;
             }
 
             if let Ok(addr) = l.parse::<SocketAddr>() {
-                parsed.extend(Self::gen_listeners(addr));
+                parsed.extend(Self::gen_listeners(addr)?);
                 continue;
             }
 
@@ -603,6 +619,19 @@ impl Cli {
 }
 
 impl NetworkOptions {
+    async fn expand_derp_map(&mut self) -> anyhow::Result<()> {
+        let Some(source) = self.derp_map.take() else {
+            return Ok(());
+        };
+        self.peers.extend(
+            crate::derp_map::load(&source)
+                .await?
+                .into_iter()
+                .map(|peer| peer.to_string()),
+        );
+        Ok(())
+    }
+
     fn parse_vpn_portal_listener(value: &str) -> anyhow::Result<SocketAddr> {
         let url: url::Url = value
             .parse()
@@ -882,32 +911,37 @@ impl NetworkOptions {
         }
 
         for port_forward in self.port_forward.iter() {
-            let example_str = ", example: udp://0.0.0.0:12345/10.126.126.1:12345";
+            let invalid = |reason: &str| {
+                anyhow::anyhow!(
+                    "invalid port forward {port_forward}: {reason}, example: udp://0.0.0.0:12345/10.126.126.1:12345"
+                )
+            };
 
             let bind_addr = format!(
                 "{}:{}",
-                port_forward.host_str().expect("local bind host is missing"),
-                port_forward.port().expect("local bind port is missing")
+                port_forward
+                    .host_str()
+                    .ok_or_else(|| invalid("local bind host is missing"))?,
+                port_forward
+                    .port()
+                    .ok_or_else(|| invalid("local bind port is missing"))?
             )
             .parse()
-            .unwrap_or_else(|_| panic!("failed to parse local bind addr {}", example_str));
+            .map_err(|_| invalid("failed to parse local bind addr"))?;
 
             let dst_addr = port_forward
                 .path_segments()
-                .unwrap_or_else(|| panic!("remote destination addr is missing {}", example_str))
-                .next()
-                .unwrap_or_else(|| panic!("remote destination addr is missing {}", example_str))
-                .to_string()
+                .and_then(|mut segments| segments.next())
+                .ok_or_else(|| invalid("remote destination addr is missing"))?
                 .parse()
-                .unwrap_or_else(|_| {
-                    panic!("failed to parse remote destination addr {}", example_str)
-                });
+                .map_err(|_| invalid("failed to parse remote destination addr"))?;
 
-            let port_forward_item = PortForwardConfig {
+            let port_forward_item = PortForwardRule {
                 bind_addr,
                 dst_addr,
                 proto: port_forward.scheme().to_string(),
-            };
+            }
+            .into();
 
             let mut old = cfg.get_port_forwards();
             old.push(port_forward_item);
@@ -918,6 +952,27 @@ impl NetworkOptions {
             cfg.set_credential_file(Some(credential_file.clone()));
         }
 
+        let mut flags = self.flags.clone();
+        #[allow(deprecated)]
+        if flags.tld_dns_zone.is_none() {
+            flags.tld_dns_zone = self.tld_dns_zone.clone();
+        }
+        cfg.patch_flags(flags);
+        let has_derp_peer = cfg
+            .get_peers()
+            .iter()
+            .any(|peer| peer.uri.scheme() == "derp");
+        if has_derp_peer {
+            anyhow::ensure!(
+                self.credential.is_none(),
+                "DERP does not support --credential"
+            );
+            anyhow::ensure!(
+                self.secure_mode != Some(false),
+                "DERP cannot be used with --secure-mode=false"
+            );
+        }
+
         if let Some(ref credential_secret) = self.credential {
             // --credential implies --secure-mode and sets the credential private key
             let c = SecureModeConfig {
@@ -926,8 +981,10 @@ impl NetworkOptions {
                 local_public_key: None,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
-        } else if let Some(secure_mode) = self.secure_mode
-            && secure_mode
+        } else if self.secure_mode == Some(true)
+            || (has_derp_peer
+                && (self.local_private_key.is_some() || self.local_public_key.is_some())
+                && cfg.get_secure_mode().is_none_or(|mode| mode.enabled))
         {
             // CLI key options replace the file's [secure_mode] keypair as a unit;
             // without them the keys already loaded from the config file win.
@@ -941,19 +998,14 @@ impl NetworkOptions {
                         .map_or((None, None), |c| (c.local_private_key, c.local_public_key))
                 };
             let c = SecureModeConfig {
-                enabled: secure_mode,
+                enabled: true,
                 local_private_key,
                 local_public_key,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
         }
 
-        let mut flags = self.flags.clone();
-        #[allow(deprecated)]
-        if flags.tld_dns_zone.is_none() {
-            flags.tld_dns_zone = self.tld_dns_zone.clone();
-        }
-        cfg.patch_flags(flags);
+        validate_derp_config(cfg)?;
         #[cfg(not(feature = "tun"))]
         cfg.patch_flags(FlagsPatch {
             no_tun: Some(true),
@@ -1096,7 +1148,7 @@ fn win_service_event_loop(
 }
 
 fn flags_from(matches: &ArgMatches) -> Result<FlagsPatch, clap::Error> {
-    let given = Flags::flags()
+    let mut given = Flags::flags()
         .iter()
         .filter_map(|field| {
             let name = field.name();
@@ -1110,6 +1162,9 @@ fn flags_from(matches: &ArgMatches) -> Result<FlagsPatch, clap::Error> {
             Some((name.to_owned(), value))
         })
         .collect::<serde_json::Map<_, _>>();
+    if let Some(value) = matches.get_one::<Value>("disable_encryption") {
+        given.insert("enable_encryption".to_owned(), value.clone());
+    }
     serde_json::from_value(Value::Object(given)).map_err(|error| {
         clap::Error::raw(
             clap::error::ErrorKind::ValueValidation,
@@ -1136,16 +1191,17 @@ fn cli_command() -> clap::Command {
     let boolish = parser.map(|v| json!(v));
     let negated = parser.map(|v| json!(!v));
 
-    Cli::command().args(Flags::flags().iter().map(|field| {
+    let command = Cli::command().arg(
+        arg("disable_encryption", "disable_encryption")
+            .short('u')
+            .conflicts_with("enable_encryption")
+            .num_args(0..=1)
+            .default_missing_value("true")
+            .value_parser(negated.clone()),
+    );
+    command.args(Flags::flags().iter().map(|field| {
         let name = field.name();
         match name {
-            // The two the command line states in the negative, which can be given
-            // bare like any other boolean flag.
-            "enable_encryption" => arg(name, "disable_encryption")
-                .short('u')
-                .num_args(0..=1)
-                .default_missing_value("true")
-                .value_parser(negated.clone()),
             "enable_ipv6" => arg(name, "disable_ipv6")
                 .num_args(0..=1)
                 .default_missing_value("true")
@@ -1269,6 +1325,11 @@ async fn run_main(
         &["CORE", "easytier_core::instance::manager"],
     )?;
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::instance::dns_server::recover_system_dns_at_startup() {
+        log::warn!(category: "DNS", ?error, "Could not restore system DNS before startup");
+    }
+
     let manager = Arc::new(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?
             .with_config_path(cli.config_dir.clone()),
@@ -1276,17 +1337,23 @@ async fn run_main(
     let result = run_with_manager(cli, manager.clone(), stop_notify).await;
     // DNS restoration needs the instance runtime and its interface to remain
     // alive until the existing asynchronous stop path has finished.
+    #[cfg(target_os = "linux")]
+    let _mutation = manager.mutation_lock().lock_owned().await;
     let stopped = manager.retain_network_instances(&[]).await;
+    #[cfg(target_os = "linux")]
+    manager.wait().await;
     result?;
     stopped?;
     Ok(())
 }
 
 async fn run_with_manager(
-    cli: Cli,
+    mut cli: Cli,
     manager: Arc<NativeInstanceManager>,
     stop_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> anyhow::Result<()> {
+    cli.network_options.expand_derp_map().await?;
+
     let _rpc_server = ApiRpcServer::new(
         cli.rpc_portal_options.rpc_portal,
         cli.rpc_portal_options.rpc_portal_whitelist,
@@ -1623,6 +1690,44 @@ mod tests {
     }
 
     #[test]
+    fn cli_encryption_spellings_preserve_polarity_and_conflict() {
+        for (arg, expected) in [
+            ("--enable-encryption", true),
+            ("--enable-encryption=false", false),
+            ("--disable-encryption", false),
+            ("-u", false),
+        ] {
+            assert_eq!(
+                parse_flags(&["easytier", arg]).unwrap().enable_encryption,
+                Some(expected)
+            );
+        }
+        for args in [
+            ["--enable-encryption=false", "--disable-encryption"],
+            ["-u", "--enable-encryption"],
+        ] {
+            let err = parse_flags(&["easytier", args[0], args[1]]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn cli_routes_spellings_set_the_same_manual_routes() {
+        for arg in ["--routes", "--manual-routes"] {
+            let cli = Cli::try_parse_from(["easytier", arg, "10.1.0.0/16,10.2.0.0/16"]).unwrap();
+            let config = TomlConfigLoader::default();
+            cli.network_options.merge_into(&config).unwrap();
+            assert_eq!(
+                config.get_routes().unwrap(),
+                vec![
+                    "10.1.0.0/16".parse().unwrap(),
+                    "10.2.0.0/16".parse().unwrap()
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn shared_runtime_is_process_only_and_reuses_thread_count() {
         let cpus = std::thread::available_parallelism().map_or(1, |count| count.get() as u32);
         for (args, shared, expected_count) in [
@@ -1764,6 +1869,17 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "websocket")]
+    fn listener_shorthand_rejects_port_offset_overflow() {
+        for input in ["65535", "127.0.0.1:65535", "[::1]:65535"] {
+            assert!(
+                Cli::parse_listeners(false, vec![input.to_string()]).is_err(),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
     fn dhcp_cli_accepts_optional_bool_or_cidr_and_overrides_config() {
         for (args, expected) in [
             (vec![], DhcpConfig::Cidr("10.20.0.0/16".parse().unwrap())),
@@ -1857,6 +1973,26 @@ mod tests {
                 Cli::try_parse_from(["easytier-core", "--dhcp", value]).is_err(),
                 "accepted {value}"
             );
+        }
+    }
+
+    #[test]
+    fn invalid_port_forward_is_an_error() {
+        for value in [
+            "tcp://0.0.0.0/10.0.0.1:80",
+            "tcp://localhost:12345/10.0.0.1:80",
+            "tcp://0.0.0.0:12345",
+            "tcp://0.0.0.0:12345/10.0.0.1",
+        ] {
+            let options = NetworkOptions {
+                port_forward: vec![value.parse().unwrap()],
+                ..Default::default()
+            };
+
+            let error = options
+                .merge_into(&TomlConfigLoader::default())
+                .unwrap_err();
+            assert!(error.to_string().contains(value), "{error}");
         }
     }
 
@@ -2109,6 +2245,35 @@ socket_mark = 42
         assert_eq!(flags.socket_mark, Some(0));
         #[cfg(not(feature = "tun"))]
         assert!(flags.no_tun);
+    }
+
+    #[test]
+    fn derp_cli_accepts_peer_and_rejects_old_flags() {
+        let matches = cli_command()
+            .try_get_matches_from([
+                "easytier",
+                "--peers=derp://example.org",
+                "--network-name=private-mesh",
+                "--network-secret=MeshSecret123456",
+            ])
+            .unwrap();
+        let mut options = Cli::from_arg_matches(&matches).unwrap().network_options;
+        options.flags = flags_from(&matches).unwrap();
+        let config = TomlConfigLoader::default();
+        options.merge_into(&config).unwrap();
+        assert_eq!(config.get_peers().len(), 1);
+        assert_eq!(
+            config.get_peers()[0].uri,
+            "derp://example.org".parse().unwrap()
+        );
+        let keys = config.get_secure_mode().unwrap();
+        assert!(keys.enabled);
+
+        assert!(
+            cli_command()
+                .try_get_matches_from(["easytier", "--enable-derp"])
+                .is_err()
+        );
     }
 
     #[test]

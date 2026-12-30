@@ -18,13 +18,23 @@ use tokio::task::JoinSet;
 pub struct RateLimitKey {
     pub chain_type: ChainType,
     pub rule_priority: u32,
+    // Buckets survive a rule reload, so a changed limit needs a new bucket
+    pub rate_limit: u32,
+    pub burst_limit: u32,
 }
 
 impl RateLimitKey {
-    pub fn new(chain_type: ChainType, rule_priority: u32) -> Self {
+    pub fn new(
+        chain_type: ChainType,
+        rule_priority: u32,
+        rate_limit: u32,
+        burst_limit: u32,
+    ) -> Self {
         Self {
             chain_type,
             rule_priority,
+            rate_limit,
+            burst_limit,
         }
     }
 }
@@ -278,7 +288,7 @@ impl AclProcessor {
             .and_then(|v1| {
                 v1.chains
                     .iter()
-                    .find(|c| c.chain_type == ChainType::Inbound as i32)
+                    .find(|c| c.enabled && c.chain_type == ChainType::Inbound as i32)
             })
             .map(|c| c.default_action())
             .unwrap_or(Action::Allow);
@@ -289,7 +299,7 @@ impl AclProcessor {
             .and_then(|v1| {
                 v1.chains
                     .iter()
-                    .find(|c| c.chain_type == ChainType::Outbound as i32)
+                    .find(|c| c.enabled && c.chain_type == ChainType::Outbound as i32)
             })
             .map(|c| c.default_action())
             .unwrap_or(Action::Allow);
@@ -300,7 +310,7 @@ impl AclProcessor {
             .and_then(|v1| {
                 v1.chains
                     .iter()
-                    .find(|c| c.chain_type == ChainType::Forward as i32)
+                    .find(|c| c.enabled && c.chain_type == ChainType::Forward as i32)
             })
             .map(|c| c.default_action())
             .unwrap_or(Action::Allow);
@@ -522,7 +532,8 @@ impl AclProcessor {
 
             // Check rate limiting if configured
             if rule.rate_limit > 0 {
-                let rule_key = RateLimitKey::new(chain_type, rule.priority);
+                let rule_key =
+                    RateLimitKey::new(chain_type, rule.priority, rule.rate_limit, rule.burst_limit);
                 cache_entry.rate_limit_keys.push(rule_key.clone());
                 cache_entry.rule_stats_vec.push(rule.rule_stats.clone());
                 if !self.check_rate_limit(&rule_key, rule.rate_limit, rule.burst_limit, true) {
@@ -1031,6 +1042,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_default_actions_skip_disabled_chains() {
+        let chains = [
+            (ChainType::Inbound, false, Action::Drop),
+            (ChainType::Outbound, false, Action::Allow),
+            (ChainType::Outbound, true, Action::Drop),
+            (ChainType::Forward, false, Action::Drop),
+            (ChainType::Forward, true, Action::Allow),
+            (ChainType::Forward, true, Action::Drop),
+        ]
+        .into_iter()
+        .map(|(chain_type, enabled, default_action)| Chain {
+            chain_type: chain_type as i32,
+            enabled,
+            default_action: default_action as i32,
+            ..Default::default()
+        })
+        .collect();
+        let acl_config = Acl {
+            acl_v1: Some(AclV1 {
+                chains,
+                ..Default::default()
+            }),
+        };
+
+        assert_eq!(
+            AclProcessor::build_default_actions(&acl_config),
+            (Action::Allow, Action::Drop, Action::Allow),
+        );
+    }
+
     #[tokio::test]
     async fn test_group_based_acl_rules() {
         let mut acl_config = Acl::default();
@@ -1515,5 +1557,53 @@ mod tests {
             result2.log_context,
             Some(AclLogContext::RateLimitDrop)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_reload_applies_changed_rate_limit() {
+        let config = |rate_limit, burst_limit| {
+            let mut acl_config = create_test_acl_config();
+            let rule = &mut acl_config.acl_v1.as_mut().unwrap().chains[0].rules[0];
+            rule.rate_limit = rate_limit;
+            rule.burst_limit = burst_limit;
+            acl_config
+        };
+        let reload = |old: &AclProcessor, acl_config| {
+            let (conn_track, rate_limiters, stats) = old.get_shared_state();
+            AclProcessor::new_with_shared_state(
+                acl_config,
+                Some(conn_track),
+                Some(rate_limiters),
+                Some(stats),
+            )
+        };
+        let packet_info = create_test_packet_info();
+        let action = |p: &AclProcessor| p.process_packet(&packet_info, ChainType::Inbound).action;
+
+        // True if the packet is dropped, or a stall let a whole token refill
+        let drops = |p: &AclProcessor, since: Instant, rate: u32| {
+            let action = action(p);
+            action == Action::Drop || since.elapsed() >= Duration::from_secs(1) / rate
+        };
+
+        // Change the rate alone, then the burst alone
+        for (rate, burst) in [(2, 1), (1, 2)] {
+            let processor = AclProcessor::new(config(1, 1));
+            let started = Instant::now();
+            assert_eq!(action(&processor), Action::Allow);
+            assert!(drops(&processor, started, 1));
+
+            // Same limits: the drained bucket is kept
+            let processor = reload(&processor, config(1, 1));
+            assert!(drops(&processor, started, 1));
+
+            // Changed limit: a new bucket with the new burst
+            let processor = reload(&processor, config(rate, burst));
+            let started = Instant::now();
+            for _ in 0..burst {
+                assert_eq!(action(&processor), Action::Allow, "{rate}/{burst}");
+            }
+            assert!(drops(&processor, started, rate), "{rate}/{burst}");
+        }
     }
 }
